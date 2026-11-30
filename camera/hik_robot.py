@@ -60,12 +60,20 @@ Differences from the D405, stated instead of papered over:
   receive counter stays flat (a link flap made the camera drop its
   session) rebuilds the session on that same capture. ``net_stats()``
   reports received/lost frames and packets.
-- **Hotplug.** GigE has no cable-level hotplug callback, so a presence
-  monitor polls broadcast discovery every 3 s: two consecutive misses
-  (~6 s) → ``down`` and the handle is released; while down, the device
-  answering discovery again fires ``on_hardware_available`` (cooldown
-  10 s) so the pool's AutoRecover reconnects without user action —
-  same timings as the D405/uEye paths.
+- **An open camera is judged by its own session, never by a probe.**
+  It is ``down`` only when it cannot deliver a frame AND its session
+  cannot be rebuilt. Two authorities, one heal (``_heal``: rebuild when
+  the camera answers, else down): the SDK's session-lost event (its
+  control-channel heartbeat, ``MV_EXCEPTION_DEV_DISCONNECT``) between
+  grabs, and a grab that cannot be served. Broadcast discovery and ping
+  are probes of the NETWORK — on a streaming link their replies are lost
+  with the camera fine (measured false downs 2026-11-24 / 11-30) — so
+  they only answer, while down, "is the lost camera back?": then
+  ``on_hardware_available`` fires (cooldown 10 s) and the pool's
+  AutoRecover reconnects without user action. Every heal is logged and
+  counted (``heals``, ``last_heal``), and so is every served capture
+  that lost packets: a camera that needs them has a cable, a switch
+  port or a PoE budget to look at.
 
 The MVS runtime (``MvCameraControl`` Python bindings, installed by
 Hikrobot's MVS package under ``/opt/MVS``) is only required to USE this
@@ -314,6 +322,14 @@ def _scpd_for(mbps, pkt_bytes, tick_hz, link_mbps=1000):
     return max(0, int(round((period - wire) * tick_hz)))
 
 
+def _log(msg):
+    """One line to stderr — the vision unit's journal. For events an
+    operator or a maintainer must be able to find afterwards (a session
+    rebuilt, packets lost): rare by construction, never per frame."""
+    sys.stderr.write(f"camera.HikRobot: {msg}\n")
+    sys.stderr.flush()
+
+
 def _dbg(msg):
     """Rescue tracing to a file when HIK_RESCUE_DEBUG is set — the
     rescue runs deep inside connect(), where a print is swallowed."""
@@ -335,6 +351,10 @@ def _dbg(msg):
 # second failed every OpenDevice. Serialize all three through one gate,
 # held only around the C-calls, never across a sleep or a callback.
 _SDK_GATE = threading.RLock()
+# The SDK's exception callback: void (*)(unsigned int msg_type, void *user).
+# MV_EXCEPTION_DEV_DISCONNECT = 0x00008001 (CameraParams_const).
+_EXC_CB_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_uint, ctypes.c_void_p)
+_DEV_DISCONNECT = 0x00008001
 
 
 def _ping(ip, timeout_s=1):
@@ -433,9 +453,14 @@ class HikRobot(Helper):
         self.gain_auto = True
         self.wb_cfg = {"auto": True}
 
-        # replug watcher (presence monitor over GigE discovery)
+        # session watcher (see _watch_start): the SDK's session-lost
+        # event, and the return of a lost camera
         self._watch_stop = threading.Event()
         self._watch_thread = None
+        self._session_lost = threading.Event()   # set by the SDK's exception callback
+        self._exc_cb = None                       # the ctypes callback — held, or the SDK calls freed memory
+        self.heals = 0                            # sessions rebuilt since this object was made (_heal)
+        self.last_heal = None                     # {"at", "reason", "rebuilt", "s"} of the latest
 
     # ── Device protocol (mirrors camera.Camera) ──────────────────────
 
@@ -942,6 +967,16 @@ class HikRobot(Helper):
             raise RuntimeError(
                 f"MV_CC_OpenDevice failed ({_err(ret)}) — {hint}")
 
+        # The SDK's own judgment of the session: its control-channel
+        # heartbeat failing raises MV_EXCEPTION_DEV_DISCONNECT on an SDK
+        # thread. The callback only flags it — no SDK call may run on
+        # that thread; the watcher heals (_watch_start).
+        self._session_lost.clear()
+        self._exc_cb = _EXC_CB_TYPE(self._on_sdk_exception)
+        ret = cam.MV_CC_RegisterExceptionCallBack(self._exc_cb, None)
+        if ret != 0:
+            raise RuntimeError(f"MV_CC_RegisterExceptionCallBack failed ({_err(ret)})")
+
         # GVCP robustness — must be set AFTER open (verified: pre-open
         # calls return OK but don't take effect). Retries keep one lost
         # control reply from escalating; per the SDK docs, "can avoid
@@ -1177,58 +1212,81 @@ class HikRobot(Helper):
 
     # ── Presence monitor → AutoRecover trigger (D405 hotplug parity) ─
 
+    def _on_sdk_exception(self, msg_type, _user):
+        """MV_CC_RegisterExceptionCallBack target — runs on an SDK thread:
+        flag only, the watcher does the work."""
+        if (int(msg_type) & 0xFFFFFFFF) == _DEV_DISCONNECT:
+            self._session_lost.set()
+
     def _watch_start(self):
         if self._watch_thread is not None and self._watch_thread.is_alive():
             return
         self._watch_stop.clear()
 
         def _loop():
-            # GigE discovery is a UDP broadcast the camera firmware
-            # answers regardless of who is streaming, so ONE poll serves
-            # both directions (no sysfs split like the uEye):
-            #
-            # while OK:   two consecutive discovery misses (~6 s) =
-            #             link/power lost. Go down NOW (no need to wait
-            #             for a grab to time out) and release the handle.
-            # while DOWN: device answering discovery again -> fire the
-            #             AutoRecover trigger (level-triggered with a
-            #             cooldown). Auto-reconnect, no user action.
+            # ONE rule for an open camera: it is judged by its own
+            # session, never by a probe of the network. It is DOWN only
+            # when it cannot deliver a frame AND its session cannot be
+            # rebuilt — the two authorities, both through _heal:
+            #   * the SDK's session-lost event (its control-channel
+            #     heartbeat), between grabs — handled here;
+            #   * a grab that cannot be served — get_all.
+            # Broadcast discovery and a 1 s ping are NOT signs of life of
+            # an open camera: on a streaming link their replies are lost
+            # with the camera fine. Measured: 2026-11-24, 5 false downs in
+            # 17 min on the robot camera during a run, 3,531 pings none
+            # missed; 2026-11-30, both cameras down at the same instant
+            # right after open (one shared enumeration) — each a paused
+            # run, and the watcher itself closed the working session.
+            # So probes answer one question only, while DOWN: is the lost
+            # camera back? -> fire the AutoRecover trigger (cooldown).
             cooldown = 10.0
             last_fire = 0.0
-            misses = 0
-            while not self._watch_stop.wait(3.0):
-                if not (self.serial_number or self.ip):
+            while not self._watch_stop.is_set():
+                lost = self._session_lost.wait(3.0)
+                if self._watch_stop.is_set():
+                    return
+                if lost:
+                    self._session_lost.clear()
+                    if self.state == "ok":
+                        self._heal("the SDK lost the GigE session (control-channel heartbeat)")
                     continue
-                present = self._present()
-                if self.state == "ok":
-                    if present:
-                        misses = 0
-                        continue
-                    misses += 1
-                    if misses >= 2:
-                        misses = 0
-                        with self._sdk_lock:
-                            self._close_handle_quiet()
-                        self._set_state(
-                            "down",
-                            "device not answering GigE discovery — "
-                            "PoE link lost?")
-                elif self.state == "down":
-                    misses = 0
-                    if present and (time.monotonic() - last_fire) >= cooldown:
-                        last_fire = time.monotonic()
-                        with self._listeners_lock:
-                            cbs = list(self._available_listeners)
-                        for cb in cbs:
-                            try:
-                                cb()
-                            except Exception:
-                                pass
+                if self.state != "down" or not (self.serial_number or self.ip):
+                    continue
+                if self._present() and (time.monotonic() - last_fire) >= cooldown:
+                    last_fire = time.monotonic()
+                    with self._listeners_lock:
+                        cbs = list(self._available_listeners)
+                    for cb in cbs:
+                        try:
+                            cb()
+                        except Exception:
+                            pass
 
         self._watch_thread = threading.Thread(
             target=_loop, daemon=True,
             name=f"hik-watch-{self.serial_number}")
         self._watch_thread.start()
+
+    def _heal(self, reason):
+        """The one place an open camera's trouble is settled: rebuild the
+        session (recover: close, the camera answering on the network,
+        reopen) — or, when it cannot be rebuilt, recover leaves it DOWN,
+        which pauses a run. True when the session is back.
+
+        Every heal is logged and counted (``heals``, ``last_heal``): a
+        camera that needs them is a cable, a switch port or a power
+        budget to look at — the alarm for the bigger issue, without a
+        false pause."""
+        t0 = time.monotonic()
+        ok = bool(self.recover())
+        dt = time.monotonic() - t0
+        self.heals += 1
+        self.last_heal = {"at": time.time(), "reason": reason, "rebuilt": ok, "s": round(dt, 1)}
+        _log(f"camera {self.serial_number}: {reason} — "
+             f"{'session rebuilt' if ok else 'NOT rebuilt, down: ' + self.msg} "
+             f"in {dt:.1f} s (heal {self.heals} since start)")
+        return ok
 
     # ── Recovery (Device protocol) ───────────────────────────────────
 
@@ -1323,7 +1381,7 @@ class HikRobot(Helper):
     def get_all(self, align_to=None, alpha=None):
         """Same 9-tuple as Camera.get_all — depth/ir slots are None
         (color-only device); depth_int is the effective intrinsics."""
-        before = self.net_stats().get("recv_frames")
+        before = self.net_stats()
         try:
             color_img = self._grab_bgr()
             self._stalls = 0
@@ -1340,27 +1398,41 @@ class HikRobot(Helper):
             # the counter is unavailable, two empty grabs in a row
             # (30 s) count as dead.
             after = self.net_stats().get("recv_frames")
-            dead = before is not None and after == before
+            b = before.get("recv_frames")
+            dead = b is not None and after == b
             self._stalls += 1
             if not (dead or self._stalls >= 2):
                 raise                       # lossy: session fine, retry
-            if not (self._present() and self.recover()):
+            if not self._heal("a capture brought no frame — the stream is dead"):
                 raise
             self._stalls = 0
             color_img = self._grab_bgr()
-        except Exception:
+        except Exception as ex:
             # Fatal grab failure. On lossy links the SDK latches the
             # device DISCONNECTED after one lost control reply (its own
-            # heartbeat included) — if the camera is still physically
-            # present, rebuild the session once and retry the grab.
-            if not (self._present() and self.recover()):
+            # heartbeat included) — rebuild the session once (when the
+            # camera answers) and retry the grab.
+            if not self._heal(f"a capture failed: {ex}"):
                 raise
             color_img = self._grab_bgr()
+        else:
+            self._report_loss(before)
         if self.state != "ok":
             self._set_state("ok", "")
         depth_int = self.intr if self.intr is not None else self._nominal
         return (None, None, None, None, None, color_img, depth_int,
                 None, time.time())
+
+    def _report_loss(self, before):
+        """A served capture that still lost packets or frames on the way
+        (resent or dropped) is logged — never a state change: the frame
+        arrived. A camera that keeps doing it has a link to look at."""
+        after = self.net_stats()
+        lp = after.get("lost_packets", 0) - before.get("lost_packets", 0)
+        lf = after.get("lost_frames", 0) - before.get("lost_frames", 0)
+        if before and after and (lp > 0 or lf > 0):
+            _log(f"camera {self.serial_number}: a capture lost {lp} packet(s), "
+                 f"{lf} frame(s) on the link (frame still delivered)")
 
     def _trigger(self):
         """Fire one software trigger. The SDK buffer is cleared first: a
