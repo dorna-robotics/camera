@@ -28,7 +28,12 @@ Differences from the D405, stated instead of papered over:
   rebooted so it asks DHCP again now that the router is up, and opened
   on the lease it gets (the router's reservation). Nothing is written
   to the camera — keep cameras factory-default and put the address in
-  the router, not the camera.
+  the router, not the camera. Every step of the rescue goes to the
+  journal (``camera.HikRobot: …``); measured on an MV-CU060 from a
+  simulated power-on state: ~16 s, back on its reservation. When it
+  cannot hand the camera back (the reset refused, or DHCP silent again)
+  the camera still works on the temporary address and says so — its
+  state message and ``address_note`` name the address and why.
 - **Intrinsics are authored or nominal.** A C-mount body takes an
   interchangeable lens, so there is no meaningful factory pinhole to
   ship as a default. Author ``K``/``D``/``native_res`` in ``camera_cfg``
@@ -330,19 +335,6 @@ def _log(msg):
     sys.stderr.flush()
 
 
-def _dbg(msg):
-    """Rescue tracing to a file when HIK_RESCUE_DEBUG is set — the
-    rescue runs deep inside connect(), where a print is swallowed."""
-    path = os.environ.get("HIK_RESCUE_DEBUG")
-    if not path:
-        return
-    try:
-        with open(path, "a") as f:
-            f.write("%.3f %s\n" % (time.time(), msg))
-    except Exception:
-        pass
-
-
 # The MVS SDK is not thread-safe across enumerate / create / open: the
 # device list it hands back lives in shared library memory, and a
 # concurrent MV_CC_EnumDevices (every live camera's presence watcher
@@ -460,6 +452,7 @@ class HikRobot(Helper):
         self._session_lost = threading.Event()   # set by the SDK's exception callback
         self._exc_cb = None                       # the ctypes callback — held, or the SDK calls freed memory
         self.heals = 0                            # sessions rebuilt since this object was made (_heal)
+        self.address_note = None                  # why the camera is on a temporary address, or None
         self.last_heal = None                     # {"at", "reason", "rebuilt", "s"} of the latest
 
     # ── Device protocol (mirrors camera.Camera) ──────────────────────
@@ -603,6 +596,7 @@ class HikRobot(Helper):
                 raise RuntimeError(msg)
             return False
 
+        self.address_note = None      # set by the rescue when it ends on a temporary address
         self._connect_kwargs = dict(
             serial_number=serial_number, ip=ip, stream=stream, K=K, D=D,
             native_res=native_res, exposure=exposure, gain=gain, wb=wb,
@@ -678,9 +672,11 @@ class HikRobot(Helper):
                         self.serial_number = self._read_string("DeviceSerialNumber")
                     except Exception:
                         self.serial_number = self.ip   # last-resort stable id
-                # end-to-end verification — one real frame
+                # end-to-end verification — one real frame. A camera
+                # the rescue left on a temporary address works — the
+                # card says where it is and why (address_note).
                 self._grab_bgr()
-                self._set_state("ok", "")
+                self._set_state("ok", self.address_note or "")
                 self._watch_start()
                 return True
             except Exception as ex:
@@ -778,6 +774,10 @@ class HikRobot(Helper):
             return dev_struct, dev
         sn = dev["serial_number"]
         subnet = f"{_ip_to_str(nic_ip & mask)}/{_ip_to_str(mask)}"
+        _log(f"camera {sn}: found at {dev['ip']}, off this host's subnet {subnet} — "
+             f"its DHCP request went unanswered at power-on (the PoE switch up "
+             f"before the router?); moving it on a temporary address, then "
+             f"resetting it to ask DHCP again")
         if not want_ip:
             # No address in the config (the GUI's Add sends only the
             # serial): any FREE address on this subnet will do — it is a
@@ -842,7 +842,7 @@ class HikRobot(Helper):
                     cam.MV_CC_DestroyHandle()
                 except Exception:
                     pass
-        _dbg(f"force {dev['ip']} -> {want_ip} ret={_err(ret)}")
+        _log(f"camera {dev['serial_number']}: Force-IP {dev['ip']} -> {want_ip} ({_err(ret)})")
         if ret != 0:
             raise RuntimeError(
                 f"Force-IP {dev['ip']} -> {want_ip} failed ({_err(ret)})")
@@ -851,7 +851,6 @@ class HikRobot(Helper):
         while time.time() < deadline:
             time.sleep(0.5)
             found = self._find(sn)
-            _dbg(f"  rediscover {sn}: {found[1]['ip'] if found else None}")
             if found and found[1]["ip"] == want_ip:
                 return found
         raise RuntimeError(
@@ -891,7 +890,7 @@ class HikRobot(Helper):
                             rreset = cam.MV_CC_SetCommandValue("DeviceReset")
                     ok = (ropen == 0 and rreset == 0)
                 except Exception as ex:
-                    _dbg(f"  reset attempt {attempt}: exception {ex}")
+                    _log(f"camera {sn}: reset attempt {attempt + 1}/8 raised {ex}")
                     ok = False
                 finally:
                     for f in (cam.MV_CC_CloseDevice, cam.MV_CC_DestroyHandle):
@@ -899,36 +898,44 @@ class HikRobot(Helper):
                             f()
                         except Exception:
                             pass
-            _dbg(f"  reset attempt {attempt}: ok={ok} "
-                 f"open={_err(ropen) if ropen is not None else None} "
-                 f"reset={_err(rreset) if rreset is not None else None}")
+            _log(f"camera {sn}: reset attempt {attempt + 1}/8 at {want_ip} — "
+                 f"{'sent' if ok else 'refused'} (open "
+                 f"{_err(ropen) if ropen is not None else '-'}, reset "
+                 f"{_err(rreset) if rreset is not None else '-'})")
             if ok:
                 break
             time.sleep(2.0)
         if not ok:
-            _dbg("reset never succeeded -> keep forced address")
-            return dev_struct, dev          # forced address works; keep it
+            # The camera works on the forced address; it is not its own.
+            self.address_note = (f"on temporary address {want_ip}: the reset that hands it "
+                                 f"back to DHCP was refused 8 times — its router "
+                                 f"reservation applies at its next power cycle")
+            _log(f"camera {sn}: {self.address_note}")
+            return dev_struct, dev
         # Discovery keeps answering for the old entry for a beat after
         # the reset — wait for the silence before waiting for the return.
         deadline = time.time() + 10.0
         while time.time() < deadline and self._find(sn):
             time.sleep(0.5)
-        _dbg(f"post-reset: camera gone from discovery after {time.time()-(deadline-10):.1f}s")
+
         deadline = time.time() + 45.0
         found = None
         while time.time() < deadline and not found:
             time.sleep(0.5)
             found = self._find(sn)
-        _dbg(f"post-reset: reappeared={bool(found)}")
         if not found:
             raise RuntimeError(
                 f"camera {sn} rebooted (to re-acquire DHCP after Force-IP "
                 f"{want_ip}) but did not come back — check PoE power")
         s, d = found
         cam_ip = int(s.SpecialInfo.stGigEInfo.nCurrentIp)
-        _dbg(f"reappeared at {d['ip']} (on-subnet={(cam_ip & mask) == (nic_ip & mask)})")
         if (cam_ip & mask) == (nic_ip & mask):
+            _log(f"camera {sn}: back from its reset on its DHCP lease {d['ip']}")
             return s, d                     # real lease — router lists it
+        self.address_note = (f"on temporary address {want_ip}: after its reset it asked "
+                             f"DHCP again and got no answer ({d['ip']}) — check the "
+                             f"router's DHCP; the reservation applies when it answers")
+        _log(f"camera {sn}: {self.address_note}")
         return self._force_ip(s, d, want_ip, mask)
 
     def _present(self):
