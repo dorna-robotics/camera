@@ -710,6 +710,19 @@ class HikRobot(Helper):
             raise RuntimeError(f"GetFloatValue({key}) failed")
         return float(v.fCurValue)
 
+    def _check_range(self, key, value):
+        """Raise before any write when ``value`` is outside the camera's
+        own range for float node ``key`` — a refused value must not leave
+        a half-applied setting (auto already switched off, value not set:
+        measured on an MV-CU060's Gain)."""
+        v = _mv.MVCC_FLOATVALUE()
+        ctypes.memset(ctypes.byref(v), 0, ctypes.sizeof(v))
+        if self._cam.MV_CC_GetFloatValue(key, v) != 0:
+            raise RuntimeError(f"GetFloatValue({key}) failed")
+        if not (v.fMin <= float(value) <= v.fMax):
+            raise ValueError(f"{key} {value} is outside this camera's range "
+                             f"{v.fMin:g}..{v.fMax:g}")
+
     def _get_enum(self, key):
         v = _mv.MVCC_ENUMVALUE()
         ctypes.memset(ctypes.byref(v), 0, ctypes.sizeof(v))
@@ -1340,7 +1353,6 @@ class HikRobot(Helper):
           and a wedged session blocks the reopen that recovery needs."""
         with self._sdk_lock:
             if self._cam is None:
-                self._set_state("down", self.msg or "not connected")
                 raise RuntimeError(
                     f"Hikrobot camera not connected"
                     f"{' — ' + self.msg if self.msg else ''} "
@@ -1380,9 +1392,10 @@ class HikRobot(Helper):
                     f"lossy link? retry, lower fps, or set bandwidth")
             except _TransientGrabError:
                 raise
-            except Exception as ex:
+            except Exception:
+                # release the wedged session; the state is the heal's to
+                # set (get_all -> _heal: rebuilt, or down)
                 self._close_handle_quiet()
-                self._set_state("down", f"frame grab failed: {ex}")
                 raise
 
     def get_all(self, align_to=None, alpha=None):
@@ -1624,9 +1637,11 @@ class HikRobot(Helper):
         link — so for lossy links this is the only correct home for
         settings access. Camera registers persist across sessions, so
         anything ``fn`` sets sticks for the next streaming session.
-        Afterwards the session is left CLOSED with state 'down'; the
-        get_all self-heal (or the pool's AutoRecover) restores the
-        streaming session on the next grab."""
+        Afterwards the session is left CLOSED — not the camera down: it
+        is there and fine, and the next grab reopens it (get_all's heal,
+        logged)."""
+        _log(f"camera {self.serial_number}: a settings change on a lossy link — the "
+             f"stream is closed for it and reopens on the next picture")
         with self._sdk_lock:
             self._close_handle_quiet()
         last = None
@@ -1664,8 +1679,6 @@ class HikRobot(Helper):
                 finally:
                     with self._sdk_lock:
                         self._close_handle_quiet()
-                    self._set_state(
-                        "down", "idle after control op — reconnect on next grab")
             except Exception as ex:
                 last = ex
                 if cam is not None and self._cam is not cam:
@@ -1689,18 +1702,19 @@ class HikRobot(Helper):
         set at connect), settings access runs in a dedicated quiet
         session — no stream ever started — via _quiet_session_op, and
         the streaming session is rebuilt on the next grab. Wired links
-        call straight through (instant), with the quiet session as the
-        fallback if a direct call ever fails."""
+        call straight through, and a failure is THAT operation's error
+        (a node the camera refuses, a value out of range), raised as it
+        is: it never tears down a working session. (It used to fall back
+        to the quiet session, which closed the stream and published the
+        camera down — a refused white-balance read paused a run,
+        2026-11-30.)"""
         if self._cam is None and self.serial_number is None and self.ip is None:
             return fn()   # never connected — honest immediate error
         lossy = bool(getattr(self, "_packet_delay", None)
                      or getattr(self, "_binning", None))
         if lossy:
             return self._quiet_session_op(fn)
-        try:
-            return fn()
-        except Exception:
-            return self._quiet_session_op(fn)
+        return fn()
 
     def get_exposure(self):
         """Current exposure time in µs."""
@@ -1718,6 +1732,7 @@ class HikRobot(Helper):
                 raise RuntimeError("Hikrobot camera not connected")
             lock = self._sdk_lock if _locked else _NullCtx()
             with lock:
+                self._check_range("ExposureTime", exposure)
                 self._cam.MV_CC_SetEnumValue("ExposureAuto", 0)   # Off
                 ret = self._cam.MV_CC_SetFloatValue("ExposureTime", float(exposure))
                 if ret != 0:
@@ -1758,6 +1773,7 @@ class HikRobot(Helper):
                 raise RuntimeError("Hikrobot camera not connected")
             lock = self._sdk_lock if _locked else _NullCtx()
             with lock:
+                self._check_range("Gain", gain)
                 ret = self._cam.MV_CC_SetEnumValue("GainAuto", 0)   # Off
                 if ret != 0:
                     raise RuntimeError(f"GainAuto off failed ({_err(ret)})")
@@ -1834,12 +1850,19 @@ class HikRobot(Helper):
     def white_balance_info(self):
         """The white balance in force: ``cfg`` as last set, and the
         camera's current red / green / blue ratios (BalanceRatio, 1024 =
-        unity) — what a ``once`` settled on, what ``hold`` keeps."""
+        unity) — what a ``once`` settled on, what ``hold`` keeps.
+
+        ``ratios`` is None while the camera's white balance is on auto
+        (BalanceWhiteAuto Continuous / Once): the camera owns them then
+        and refuses the channel selector (MV_E_GC_ACCESS, measured on an
+        MV-CU060). Read them after a ``hold``. Never writes otherwise."""
         def body():
             if self._cam is None:
                 raise RuntimeError("Hikrobot camera not connected")
             ratios = {}
             with self._sdk_lock:
+                if self._get_enum("BalanceWhiteAuto") != 0:      # 0 = Off: ratios held, readable
+                    return {"cfg": dict(self.wb_cfg), "ratios": None}
                 for name, sel in (("red", 0), ("green", 1), ("blue", 2)):
                     ret = self._cam.MV_CC_SetEnumValue("BalanceRatioSelector", sel)
                     if ret != 0:
