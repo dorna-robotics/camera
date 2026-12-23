@@ -447,6 +447,8 @@ class Camera(Helper):
         self.serial_number = None
         self.state = "down"          # "ok" | "down" | "recovering"
         self.msg = "not connected"
+        self.intr = None               # authored K/D shim, else None
+        self.intr_source = "factory"
         # Default channel set — connect() overwrites this. Pre-set so the
         # frame() helpers have a sane fallback if queried before connect.
         self._enabled_channels = {"color", "depth"}
@@ -819,18 +821,29 @@ class Camera(Helper):
         return rs.video_stream_profile(prof).get_intrinsics()
 
 
+    def _intr_in_effect(self, stream):
+        """The intrinsics in effect for ``stream``: the authored K/D (scaled to
+        the running mode) for color when one was passed at connect — the
+        same values every frame's projection uses — else the live profile's
+        factory values. ``intr_source`` says which."""
+        if stream == "color" and self.intr is not None:
+            return self.intr
+        return self._stream_intrinsics(stream)
+
+
     def get_K(self, stream="color"):
-        """Live intrinsic matrix as plain nested lists (JSON-safe, no numpy):
-        [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] — paste-ready for camera_cfg."""
-        i = self._stream_intrinsics(stream)
+        """Intrinsic matrix in effect, as plain nested lists (JSON-safe, no
+        numpy): [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] — paste-ready for
+        camera_cfg."""
+        i = self._intr_in_effect(stream)
         return [[float(i.fx), 0.0, float(i.ppx)],
                 [0.0, float(i.fy), float(i.ppy)],
                 [0.0, 0.0, 1.0]]
 
 
     def get_D(self, stream="color"):
-        """Live distortion coefficients as a plain list (JSON-safe, no numpy)."""
-        i = self._stream_intrinsics(stream)
+        """Distortion coefficients in effect, as a plain list (JSON-safe, no numpy)."""
+        i = self._intr_in_effect(stream)
         return [float(v) for v in i.coeffs]
 
 
@@ -1138,6 +1151,7 @@ class Camera(Helper):
             # resolution poisons every pixel->world computation.
             actual = self.stream_actual or stream
             self.intr = None
+            self.intr_source = "factory"
             if K is not None and D is not None:
                 K_ = np.array(K)
                 D_ = np.array(D)
@@ -1157,6 +1171,7 @@ class Camera(Helper):
                 intr.model  = rs.distortion.brown_conrady
                 intr.coeffs = [float(D_[0]), float(D_[1]), float(D_[2]), float(D_[3]), float(D_[4])]
                 self.intr = intr
+                self.intr_source = "override"
 
             return profile
 

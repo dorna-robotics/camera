@@ -115,6 +115,7 @@ class UEyeXS(Helper):
         self.width = 0
         self.height = 0
         self.intr = None               # authored K/D shim, else None
+        self.intr_source = "nominal"
         self.mode = "bgr"
         self.stream = None             # {"width","height","fps"} actual
         self.stream_actual = None
