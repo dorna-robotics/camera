@@ -456,10 +456,21 @@ class Oak(Helper):
                 self._set_state("down", f"frame grab failed: {ex}")
                 raise
 
+    @staticmethod
+    def _taken(f):
+        """When the frame was taken, as time.time(): the middle of its
+        exposure. The device stamps exposure start and end on the host's
+        steady clock (dai.Clock), so the age is exact; the frame arrives
+        ~150 ms later at 12 MP (readout, ISP, USB)."""
+        start = f.getTimestamp(dai.CameraExposureOffset.START)
+        end = f.getTimestamp(dai.CameraExposureOffset.END)
+        return time.time() - (dai.Clock.now() - (start + (end - start) / 2)).total_seconds()
+
     def get_all(self, align_to=None, alpha=None):
         """Same 9-tuple as Camera.get_all — depth/ir slots are None
         (color-only device); depth_int is the frame's own intrinsics, or
-        the authored ones."""
+        the authored ones; the timestamp is when the frame was taken (the
+        middle of its exposure, as time.time()), not when it arrived."""
         try:
             color_img, f = self._grab()
         except Exception:
@@ -473,7 +484,7 @@ class Oak(Helper):
         self._factory = self._frame_intr(f)
         depth_int = self.intr if self.intr is not None else self._factory
         return (None, None, None, None, None, color_img, depth_int,
-                None, time.time())
+                None, self._taken(f))
 
     # ── Intrinsics (mirrors Camera) ──────────────────────────────────
 
