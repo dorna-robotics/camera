@@ -24,7 +24,7 @@ What is different, stated instead of papered over:
 - **Factory intrinsics, per frame.** Luxonis calibrates each unit; the
   camera matrix and the 14-coefficient (OpenCV rational) distortion of
   EXACTLY the frame delivered — after the device's own crop/scale — come
-  with every frame (``ImgFrame.getTransformation``). The full-resolution
+  with every frame (``getTransformation``). The raw full-resolution
   stream is the whole 4056 x 3040 sensor, in the ISP's own YUV420
   format: asking for any other format sends the frame through a
   conversion that crops it to 4000 x 3000 (measured). Authored
@@ -32,6 +32,13 @@ What is different, stated instead of papered over:
 - **Fresh frames.** The camera streams; ``get_all`` returns the first
   frame whose exposure STARTED after the call (device timestamps are
   synced to the host clock), never a buffered one.
+- **JPEG from the camera, 30 fps, by default.** The camera compresses
+  each frame itself and the host unpacks only the frames it uses. A raw
+  12 MP frame is 18.5 MB and the link carries ~200 MB/s — 11 fps at
+  most; a JPEG of quality 95 is ~4 MB and all 30 fps arrive (measured,
+  OAK-1 W on a Jetson). The encoder takes NV12, so the full picture is
+  4000 x 3000. ``stream={"jpeg": 80}`` sets the quality (1-100),
+  ``{"jpeg": 0, "fps": 10}`` streams raw frames.
 - **Controls apply a few frames late.** Exposure and white balance are
   sent to the ISP and take effect ~1-3 s later (measured at 5 fps); the
   setters wait until the frames confirm the change, and say if they
@@ -59,6 +66,7 @@ and ``connect()`` fails with the install line.
 import threading
 import time
 
+import cv2
 import numpy as np
 
 from .camera import Helper
@@ -72,11 +80,12 @@ except Exception as _ex:     # absent or broken install — say so at use
 
 _WARNED = {"sdk": False}
 
-# The full-resolution stream: every pixel the sensor gives (4056 x 3040),
-# at a rate a USB 3 link and the host carry without strain (12 MP YUV420
-# ~ 18 MB a frame — half the bytes of BGR over the link); the host
-# converts the frames it actually uses.
-DEFAULT_FPS = 10
+# What connect() streams when ``stream`` does not say: the full picture
+# (4000 x 3000, NV12 — the format the JPEG encoder takes) as JPEG, at the
+# sensor's top rate for it. Raw 12 MP does not fit the USB 3 link above 11 fps.
+DEFAULT_FPS = 30
+DEFAULT_JPEG = 95
+JPEG_FULL_SIZE = (4000, 3000)
 # How long a setter waits for the frames to show its change, and how
 # long a grab waits for a fresh frame.
 CONTROL_TIMEOUT_S = 6.0
@@ -135,7 +144,7 @@ class Oak(Helper):
         self.intr_source = "factory"
         self._factory = None           # the delivered frame's own K/D
         self.mode = "bgr"
-        self.stream = None             # requested {"width","height","fps"}
+        self.stream = None             # requested {"width","height","fps","jpeg"}
         self.stream_actual = None
         self.filter = {}
         # Color-only device — camera_list reports this so channel pickers
@@ -290,14 +299,25 @@ class Oak(Helper):
 
         p = dai.Pipeline(dev)
         cam = p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_A)
-        fps = float((stream or {}).get("fps") or DEFAULT_FPS)
-        if stream and stream.get("width") and stream.get("height"):
-            out = cam.requestOutput((int(stream["width"]), int(stream["height"])),
-                                    dai.ImgFrame.Type.NV12, fps=fps)
+        stream = stream or {}
+        fps = float(stream.get("fps") or DEFAULT_FPS)
+        jpeg = int(stream.get("jpeg", DEFAULT_JPEG))        # 0 = raw frames
+        size = None
+        if stream.get("width") and stream.get("height"):
+            size = (int(stream["width"]), int(stream["height"]))
+        elif jpeg:
+            size = JPEG_FULL_SIZE
+        if size:
+            out = cam.requestOutput(size, dai.ImgFrame.Type.NV12, fps=fps)
         else:
             # NO type: the ISP's own YUV420 frame, the whole 4056 x 3040.
             # Any explicit type adds a conversion that crops to 4000 x 3000.
             out = cam.requestFullResolutionOutput(fps=fps)
+        if jpeg:
+            enc = p.create(dai.node.VideoEncoder).build(
+                out, frameRate=fps, profile=dai.VideoEncoderProperties.Profile.MJPEG)
+            enc.setQuality(jpeg)
+            out = enc.out
         self._q = out.createOutputQueue(maxSize=1, blocking=False)
         self._ctl = cam.inputControl.createInputQueue()
         self._pipeline = p
@@ -313,7 +333,7 @@ class Oak(Helper):
         # intrinsics are the stream's
         f = self._fresh(time.monotonic() + max(GRAB_TIMEOUT_S, 5.0))
         self.width, self.height = int(f.getWidth()), int(f.getHeight())
-        self.stream_actual = {"width": self.width, "height": self.height, "fps": fps}
+        self.stream_actual = {"width": self.width, "height": self.height, "fps": fps, "jpeg": jpeg}
         self._factory = self._frame_intr(f)
 
         if K is not None and D is not None:
@@ -389,6 +409,8 @@ class Oak(Helper):
                             self._close_quiet()
                         self._set_state("down", "device lost on USB — unplugged?")
                 elif self.state == "down":
+                    if self._watch_stop.is_set():
+                        return      # close() ran during the USB check: not a replug
                     misses = 0
                     if present and (time.monotonic() - last_fire) >= cooldown:
                         last_fire = time.monotonic()
@@ -442,7 +464,7 @@ class Oak(Helper):
                 time.sleep(0.005)
                 continue
             self._last = f
-            if f.getTimestamp(dai.CameraExposureOffset.START) >= t_req:
+            if self._exposed(f)[0] >= t_req:
                 return f
         raise RuntimeError(f"no fresh frame within {GRAB_TIMEOUT_S:g} s")
 
@@ -450,11 +472,28 @@ class Oak(Helper):
         with self._lock:
             try:
                 f = self._fresh(time.monotonic() + GRAB_TIMEOUT_S)
-                return f.getCvFrame(), f
+                return self._picture(f), f
             except Exception as ex:
                 self._close_quiet()
                 self._set_state("down", f"frame grab failed: {ex}")
                 raise
+
+    @staticmethod
+    def _picture(f):
+        """The frame as a BGR image."""
+        if isinstance(f, dai.EncodedFrame):
+            img = cv2.imdecode(np.asarray(f.getData(), dtype=np.uint8), cv2.IMREAD_COLOR)
+            if img is None:
+                raise RuntimeError("the camera sent a JPEG that does not decode")
+            return img
+        return f.getCvFrame()
+
+    @staticmethod
+    def _exposed(f):
+        """When the frame's exposure started and ended, on dai.Clock. (An
+        EncodedFrame has only the end and the duration.)"""
+        end = f.getTimestamp()
+        return end - f.getExposureTime(), end
 
     @staticmethod
     def _taken(f):
@@ -462,8 +501,7 @@ class Oak(Helper):
         exposure. The device stamps exposure start and end on the host's
         steady clock (dai.Clock), so the age is exact; the frame arrives
         ~150 ms later at 12 MP (readout, ISP, USB)."""
-        start = f.getTimestamp(dai.CameraExposureOffset.START)
-        end = f.getTimestamp(dai.CameraExposureOffset.END)
+        start, end = Oak._exposed(f)
         return time.time() - (dai.Clock.now() - (start + (end - start) / 2)).total_seconds()
 
     def get_all(self, align_to=None, alpha=None):
