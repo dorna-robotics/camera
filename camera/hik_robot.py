@@ -95,6 +95,7 @@ import time
 import numpy as np
 
 from .camera import Helper
+from .history import Recording
 
 
 def _mvimport_paths():
@@ -403,7 +404,7 @@ class _HikIntrinsics(object):
         self.coeffs = [float(v) for v in (coeffs if coeffs is not None else [0.0] * 5)]
 
 
-class HikRobot(Helper):
+class HikRobot(Recording, Helper):
     # Inherits Helper's pure projection math (pixel/xyz_estimate) — the
     # same surface Detection calls on the D405 class. Helper.xyz needs
     # depth and honestly fails on this color-only device.
@@ -1224,6 +1225,7 @@ class HikRobot(Helper):
                     pass
 
     def close(self):
+        self.record_stop()
         self._watch_stop.set()
         with self._sdk_lock:
             self._close_handle_quiet()

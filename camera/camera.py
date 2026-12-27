@@ -8,6 +8,8 @@ import random
 import subprocess
 import os
 
+from .history import Recording
+
 
 """
 Euclidean dimension is in mm
@@ -426,7 +428,7 @@ def _rs_ensure_context():
             pass
 
 
-class Camera(Helper):
+class Camera(Recording, Helper):
     """docstring for ClassName
 
     Camera also structurally satisfies the workspace.devices.Device
@@ -467,6 +469,10 @@ class Camera(Helper):
         self._last_frame_number = -1
         self._last_frame_ts = 0.0
         self._last_wall_ts = 0.0
+        # One frame at a time: a recording camera (history.py) is read by
+        # its own thread too, and neither the freshness baseline nor the
+        # depth filters may see two at once.
+        self._frame_lock = threading.Lock()
 
         # Depth → 8-bit scale for the colorized ``depth_img`` produced by
         # ``get_all`` (out = depth_mm × depth_alpha, capped at 255, then
@@ -874,6 +880,17 @@ class Camera(Helper):
         return align_to
 
     def frame(self, align_to=rs.stream.color, time_out=2):
+        with self._frame_lock:
+            return self._frame(align_to, time_out)
+
+    def _taken_at(self, shot):
+        frames = shot[7]
+        # hardware_clock: the camera's own counter, no time of day
+        if frames.get_frame_timestamp_domain() == rs.timestamp_domain.hardware_clock:
+            return time.time()
+        return shot[8]
+
+    def _frame(self, align_to, time_out):
         # Frame fetch is the single source of truth for "is the camera
         # healthy": did pyrealsense give us a frame? If yes → ok. If
         # no → down AND raise so the caller catches it, the orchestrator
@@ -1282,6 +1299,7 @@ class Camera(Helper):
         return self.get_exposure()
     
     def close(self):
+        self.record_stop()
         try:
             self.pipeline.stop()
         except:

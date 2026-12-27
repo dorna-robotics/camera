@@ -70,6 +70,7 @@ import cv2
 import numpy as np
 
 from .camera import Helper
+from .history import Recording, Shot
 
 try:
     import depthai as dai
@@ -113,7 +114,7 @@ class _OakIntrinsics(object):
         self.coeffs = [float(v) for v in (coeffs if coeffs is not None else [0.0] * 5)]
 
 
-class Oak(Helper):
+class Oak(Recording, Helper):
     # Helper gives the pure projection math (pixel / xyz_estimate) the
     # D405 class has; Helper.xyz needs depth and honestly fails here.
 
@@ -137,6 +138,7 @@ class Oak(Helper):
         self._connect_kwargs = {}
         self._recover_lock = threading.Lock()
         self._last = None              # metadata of the last frame seen
+        self._newest = threading.Condition()   # a new _last, while recording
 
         self.width = 0
         self.height = 0
@@ -376,6 +378,7 @@ class Oak(Helper):
                     pass
 
     def close(self):
+        self.record_stop()
         self._watch_stop.set()
         with self._lock:
             self._close_quiet()
@@ -457,16 +460,63 @@ class Oak(Helper):
                                f"{' — ' + self.msg if self.msg else ''} (call connect() again)")
         t_req = dai.Clock.now()
         while time.monotonic() < deadline:
-            f = self._q.tryGet()
+            f = self._next()
             if f is None:
                 if self._dev is None or self._dev.isClosed():
                     raise RuntimeError("OAK device closed — lost on USB?")
-                time.sleep(0.005)
                 continue
-            self._last = f
             if self._exposed(f)[0] >= t_req:
                 return f
         raise RuntimeError(f"no fresh frame within {GRAB_TIMEOUT_S:g} s")
+
+    def _next(self):
+        """The next frame of the stream, None when there is none yet. The
+        frame queue has ONE reader: whoever asks, or, while the camera
+        records, the recording thread — then the frame comes from it."""
+        if self.history is not None:
+            with self._newest:
+                return self._last if self._newest.wait(0.1) else None
+        f = self._q.tryGet()
+        if f is None:
+            time.sleep(0.005)
+        else:
+            self._last = f
+        return f
+
+    def record(self, history_s, fps):
+        with self._lock:                # no grab in progress: the queue changes its reader
+            super().record(history_s, fps)
+
+    def record_stop(self):
+        with self._lock:
+            super().record_stop()
+
+    def _record_loop(self, history, end):
+        """Reads every frame of the stream and keeps ``history.fps`` of
+        them a second, as the JPEG the camera made. A lost camera has no
+        queue: nothing to read until its recovery has opened a new one."""
+        while not end.is_set():
+            q = self._q
+            try:
+                f = q.tryGet() if q is not None else None
+            except Exception:           # closed under us
+                f = None
+            if f is None:
+                end.wait(0.005 if q is not None else 0.2)
+                continue
+            with self._newest:
+                self._last = f
+                self._newest.notify_all()
+            t = self._taken(f)
+            if not history.due(t):
+                continue
+            if isinstance(f, dai.EncodedFrame):
+                jpeg = np.asarray(f.getData(), dtype=np.uint8).tobytes()
+            else:                       # stream={"jpeg": 0}: raw frames
+                jpeg = cv2.imencode(".jpg", f.getCvFrame(), [int(cv2.IMWRITE_JPEG_QUALITY), DEFAULT_JPEG])[1].tobytes()
+            history.add(Shot(t, jpeg, f.getWidth(), f.getHeight(),
+                             {"exposure_us": round(f.getExposureTime().total_seconds() * 1e6),
+                              "iso": int(f.getSensitivity()), "wb_k": int(f.getColorTemperature())}))
 
     def _grab(self):
         with self._lock:

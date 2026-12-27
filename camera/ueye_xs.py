@@ -56,6 +56,7 @@ import numpy as np
 import cv2
 
 from .camera import Helper
+from .history import Recording
 
 try:
     from pyueye import ueye
@@ -79,7 +80,7 @@ class _UEyeIntrinsics(object):
         self.coeffs = [float(v) for v in (coeffs if coeffs is not None else [0.0] * 5)]
 
 
-class UEyeXS(Helper):
+class UEyeXS(Recording, Helper):
     # Inherits Helper's pure projection math (pixel/xyz_estimate) — the
     # same surface Detection calls on the D405 class. Helper.xyz needs
     # depth and honestly fails on this color-only device.
@@ -389,6 +390,7 @@ class UEyeXS(Helper):
                 pass
 
     def close(self):
+        self.record_stop()
         self._watch_stop.set()
         with self._sdk_lock:
             self._close_handle_quiet()
