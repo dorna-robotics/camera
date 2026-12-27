@@ -17,6 +17,7 @@ processor time — choose ``fps`` with that in mind.
 """
 
 import collections
+import math
 import threading
 import time
 
@@ -98,6 +99,15 @@ class History(object):
         if not found:
             raise RuntimeError("camera history: no photo at %.3f any more — it keeps %g s" % (before, self.seconds))
         return found[-1]
+
+    def newest(self, after, timeout=3.0):
+        """The last photo, once it is one taken later than ``after``
+        (waits for it): for something that looks all the time — never the
+        same photo twice, and never behind when looking takes longer than
+        a photo."""
+        with self._cv:
+            self._wait_past(math.nextafter(after, math.inf), timeout)
+            return self._shots[-1]
 
     def between(self, t0, t1, timeout=3.0):
         """Every photo taken from ``t0`` to ``t1`` (waits for the end)."""
