@@ -39,6 +39,13 @@ What is different, stated instead of papered over:
   OAK-1 W on a Jetson). The encoder takes NV12, so the full picture is
   4000 x 3000. ``stream={"jpeg": 80}`` sets the quality (1-100),
   ``{"jpeg": 0, "fps": 10}`` streams raw frames.
+- **Two more channels of the same shots**, with ``stream={"live": True}``
+  (a camera that is looked at all the time), made by the camera's own
+  chip next to the photo: a small one that is not compressed (``look``,
+  1000 x 750), for a detection that never stops (a watcher) — here sooner,
+  and nothing to unpack (a 12 MP JPEG: ~60 ms) — and a JPEG of a screen's
+  size (``view``, 1600 x 1200) for a live view. Full rate up to 10 photos
+  a second; asked for 30 the camera makes about 15.
 - **Controls apply a few frames late.** Exposure and white balance are
   sent to the ISP and take effect ~1-3 s later (measured at 5 fps); the
   setters wait until the frames confirm the change, and say if they
@@ -65,6 +72,7 @@ and ``connect()`` fails with the install line.
 
 import threading
 import time
+from datetime import timedelta
 
 import cv2
 import numpy as np
@@ -91,6 +99,9 @@ JPEG_FULL_SIZE = (4000, 3000)
 # long a grab waits for a fresh frame.
 CONTROL_TIMEOUT_S = 6.0
 GRAB_TIMEOUT_S = 3.0
+# The two other channels' sizes, of the photo's.
+LOOK_SCALE = 0.25
+VIEW_SCALE, VIEW_JPEG = 0.4, 80
 
 
 def _warn_sdk_missing():
@@ -114,6 +125,31 @@ class _OakIntrinsics(object):
         self.coeffs = [float(v) for v in (coeffs if coeffs is not None else [0.0] * 5)]
 
 
+class _Channel(object):
+    """One more output of the camera: its newest frame, for everyone who
+    asks."""
+
+    def __init__(self, out):
+        self._q = out.createOutputQueue(maxSize=1, blocking=False)
+        self._last = None               # (frame, when it was taken)
+        self._lock = threading.Lock()   # one reads the queue, for all
+
+    def newest(self, after, timeout):
+        """(frame, when it was taken), once it is later than ``after``."""
+        end = time.monotonic() + timeout
+        with self._lock:
+            f = self._q.tryGet()            # nobody may have asked for a while: _last is old then
+            while True:
+                if f is not None:
+                    self._last = f, Oak._taken(f)
+                if self._last is not None and self._last[1] > after:
+                    return self._last
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise RuntimeError("OAK: no picture taken after %.3f arrived within %g s" % (after, timeout))
+                f = self._q.get(timedelta(seconds=left))
+
+
 class Oak(Recording, Helper):
     # Helper gives the pure projection math (pixel / xyz_estimate) the
     # D405 class has; Helper.xyz needs depth and honestly fails here.
@@ -133,6 +169,7 @@ class Oak(Recording, Helper):
         self._dev = None               # dai.Device, None when closed
         self._pipeline = None
         self._q = None                 # frame queue (latest frame only)
+        self._look = self._view = None     # the two other channels (_Channel)
         self._ctl = None               # control queue into the ISP
         self._lock = threading.RLock()
         self._connect_kwargs = {}
@@ -146,7 +183,7 @@ class Oak(Recording, Helper):
         self.intr_source = "factory"
         self._factory = None           # the delivered frame's own K/D
         self.mode = "bgr"
-        self.stream = None             # requested {"width","height","fps","jpeg"}
+        self.stream = None             # requested {"width","height","fps","jpeg","live"}
         self.stream_actual = None
         self.filter = {}
         # Color-only device — camera_list reports this so channel pickers
@@ -315,11 +352,24 @@ class Oak(Recording, Helper):
             # NO type: the ISP's own YUV420 frame, the whole 4056 x 3040.
             # Any explicit type adds a conversion that crops to 4000 x 3000.
             out = cam.requestFullResolutionOutput(fps=fps)
-        if jpeg:
+
+        def smaller(scale, w, h):       # the shot at ``scale``, when its sides are multiples of w and h
+            wh = [round(v * scale, 3) for v in size or ()]
+            if wh and wh[0] % w == 0 and wh[1] % h == 0:
+                return cam.requestOutput((int(wh[0]), int(wh[1])), dai.ImgFrame.Type.NV12, fps=fps)
+
+        def mjpeg(out, quality):
             enc = p.create(dai.node.VideoEncoder).build(
                 out, frameRate=fps, profile=dai.VideoEncoderProperties.Profile.MJPEG)
-            enc.setQuality(jpeg)
-            out = enc.out
+            enc.setQuality(quality)
+            return enc.out
+
+        if stream.get("live"):
+            look, view = smaller(LOOK_SCALE, 2, 2), smaller(VIEW_SCALE, 16, 8)     # NV12's step, the encoder's
+            self._look = look and _Channel(look)
+            self._view = view and _Channel(mjpeg(view, VIEW_JPEG))
+        if jpeg:
+            out = mjpeg(out, jpeg)
         self._q = out.createOutputQueue(maxSize=1, blocking=False)
         self._ctl = cam.inputControl.createInputQueue()
         self._pipeline = p
@@ -335,7 +385,8 @@ class Oak(Recording, Helper):
         # intrinsics are the stream's
         f = self._fresh(time.monotonic() + max(GRAB_TIMEOUT_S, 5.0))
         self.width, self.height = int(f.getWidth()), int(f.getHeight())
-        self.stream_actual = {"width": self.width, "height": self.height, "fps": fps, "jpeg": jpeg}
+        self.stream_actual = {"width": self.width, "height": self.height, "fps": fps, "jpeg": jpeg,
+                              "live": self._look is not None and self._view is not None}
         self._factory = self._frame_intr(f)
 
         if K is not None and D is not None:
@@ -368,7 +419,7 @@ class Oak(Recording, Helper):
     def _close_quiet(self):
         p, self._pipeline = self._pipeline, None
         dev, self._dev = self._dev, None
-        self._q = self._ctl = None
+        self._q = self._ctl = self._look = self._view = None
         for fn in ((lambda: p.stop()) if p is not None else None,
                    (lambda: dev.close()) if dev is not None else None):
             if fn is not None:
@@ -517,6 +568,23 @@ class Oak(Recording, Helper):
             history.add(Shot(t, jpeg, f.getWidth(), f.getHeight(),
                              {"exposure_us": round(f.getExposureTime().total_seconds() * 1e6),
                               "iso": int(f.getSensitivity()), "wb_k": int(f.getColorTemperature())}))
+
+    def look(self, after, scale, timeout=GRAB_TIMEOUT_S):
+        """``Recording.look`` from its channel, at that channel's scale;
+        any other scale comes out of the history."""
+        channel = self._look
+        if channel is None or scale != LOOK_SCALE:
+            return super().look(after, scale, timeout)
+        f, t = channel.newest(after, timeout)
+        return f.getCvFrame(), t, (self.width, self.height)
+
+    def view(self, after, timeout=GRAB_TIMEOUT_S):
+        """``Recording.view`` from its channel."""
+        channel = self._view
+        if channel is None:
+            return super().view(after, timeout)
+        f, t = channel.newest(after, timeout)
+        return f.getData().tobytes(), t
 
     def _grab(self):
         with self._lock:

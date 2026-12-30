@@ -60,4 +60,28 @@ assert c.grabs > n
 c.record(1, 5); assert c.history.fps == 5
 c.record_stop(); n = c.grabs; time.sleep(0.3)
 assert c.history is None and c.grabs == n
+
+# the OAK's own channels: the newest frame, never one from before a pause
+from camera.oak import Oak, _Channel
+Oak._taken = staticmethod(lambda f: f)              # a frame is when it was taken
+
+
+class Q:                                            # as maxSize=1, blocking=False
+    f = None
+    def createOutputQueue(self, **k): return self
+    def tryGet(self): f, self.f = self.f, None; return f
+    def get(self, wait):
+        end = time.time() + wait.total_seconds()
+        while time.time() < end:
+            f = self.tryGet()
+            if f is not None: return f
+            time.sleep(0.005)
+
+
+q = Q(); ch = _Channel(q)
+q.f = 1.0; assert ch.newest(0, 1) == (1.0, 1.0) == ch.newest(0, 1), "for everyone who asks"
+q.f = 9.0; assert ch.newest(0, 1)[1] == 9.0, "not the one from before the pause"
+assert fails(ch.newest, 9.0, 0.1)
+threading.Timer(0.1, lambda: setattr(q, "f", 10.0)).start()
+assert ch.newest(9.0, 1)[1] == 10.0, "waits for it"
 print("ok")

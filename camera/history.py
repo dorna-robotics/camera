@@ -4,6 +4,8 @@
     cam.history.photo(before=t)          # the last photo taken before t
     cam.history.photo(after=t)           # the first one taken after t
     cam.history.between(t0, t1)          # every photo of that time
+    cam.look(after=t, scale=0.25)        # the newest picture later than t, unpacked
+    cam.view(after=t)                    # the same for a screen: a JPEG of a screen's size
     cam.record_stop()
 
 Without ``record`` a camera is as it always was: a photo when asked.
@@ -22,12 +24,25 @@ import threading
 import time
 
 import cv2
+import numpy as np
 
 JPEG_QUALITY = 95
+VIEW_WIDTH = 2000           # a photo up to this wide goes to a screen as it is
+SCALES = {1: cv2.IMREAD_COLOR, 0.5: cv2.IMREAD_REDUCED_COLOR_2, 0.25: cv2.IMREAD_REDUCED_COLOR_4}
 # Kept beyond ``history_s``: a photo reaches the history a fraction of a
 # second after it was taken, and who asks for "the last 2 s" asks a moment
 # later — the oldest of them must still be here.
 MARGIN_S = 2.0
+
+
+def unpack(jpeg, scale=1):
+    """A photo's JPEG as a BGR image at ``scale`` (1, 0.5, 0.25): a JPEG
+    unpacks to a half or a quarter directly, faster than the whole picture
+    and a resize — 12 MP to a quarter is still ~60 ms on a Jetson."""
+    img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), SCALES[scale])
+    if img is None:
+        raise RuntimeError("a photo in the history does not decode")
+    return img
 
 
 class Shot(object):
@@ -152,6 +167,31 @@ class Recording(object):
             self._record_end.set()
             t.join(timeout=15)
         self.history = None
+
+    def look(self, after, scale, timeout=3.0):
+        """For something that looks all the time: the newest picture, once
+        it is one taken later than ``after`` -> (BGR image at ``scale`` of
+        the camera's size, when it was taken, the camera's size). Out of
+        the history; a camera with a channel for it overrides this (Oak)."""
+        if self.history is None:
+            raise RuntimeError("camera %s does not record" % self.serial_number)
+        shot = self.history.newest(after, timeout)
+        return unpack(shot.jpeg, scale), shot.t, (shot.width, shot.height)
+
+    def view(self, after, timeout=3.0):
+        """For a screen that shows the camera live: the newest picture,
+        once it is one taken later than ``after`` -> (JPEG, when it was
+        taken). Out of the history, a big photo at half its size; a camera
+        that makes such a JPEG itself overrides this (Oak)."""
+        if self.history is None:
+            raise RuntimeError("camera %s does not record" % self.serial_number)
+        shot = self.history.newest(after, timeout)
+        if shot.width <= VIEW_WIDTH:
+            return shot.jpeg, shot.t
+        ok, buf = cv2.imencode(".jpg", unpack(shot.jpeg, 0.5), [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        if not ok:
+            raise RuntimeError("jpeg encode failed")
+        return buf.tobytes(), shot.t
 
     def _taken_at(self, shot):
         """When the ``get_all`` answer ``shot`` was taken, time.time()."""
