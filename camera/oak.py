@@ -43,9 +43,8 @@ What is different, stated instead of papered over:
   (a camera that is looked at all the time), made by the camera's own
   chip next to the photo: a small one that is not compressed (``look``,
   1000 x 750), for a detection that never stops (a watcher) — here sooner,
-  and nothing to unpack (a 12 MP JPEG: ~60 ms) — and a JPEG of a screen's
-  size (``view``, 1600 x 1200) for a live view. Full rate up to 10 photos
-  a second; asked for 30 the camera makes about 15.
+  and nothing to unpack (a 12 MP JPEG: ~60 ms) — and an H.264 video
+  (``video``, 1600 x 1200) for a live view.
 - **Controls apply a few frames late.** Exposure and white balance are
   sent to the ISP and take effect ~1-3 s later (measured at 5 fps); the
   setters wait until the frames confirm the change, and say if they
@@ -70,6 +69,7 @@ module imports without it, enumeration returns [] and says why once,
 and ``connect()`` fails with the install line.
 """
 
+import queue
 import threading
 import time
 from datetime import timedelta
@@ -101,7 +101,7 @@ CONTROL_TIMEOUT_S = 6.0
 GRAB_TIMEOUT_S = 3.0
 # The two other channels' sizes, of the photo's.
 LOOK_SCALE = 0.25
-VIEW_SCALE, VIEW_JPEG = 0.4, 80
+VIDEO_SCALE, VIDEO_KBPS = 0.4, 3000
 
 
 def _warn_sdk_missing():
@@ -150,6 +150,46 @@ class _Channel(object):
                 f = self._q.get(timedelta(seconds=left))
 
 
+class _Video(object):
+    """The camera's H.264 output, for everyone who watches: each gets
+    every chunk, from the next keyframe on."""
+
+    BEHIND = 50                     # chunks a watcher may fall behind before it is let go
+
+    def __init__(self, out):
+        self._to = []               # a queue.Queue per watcher
+        self._q = out.createOutputQueue(maxSize=30, blocking=False)
+        self._q.addCallback(self._chunk)
+
+    def _chunk(self, f):
+        if not self._to:
+            return
+        chunk = (np.asarray(f.getData(), dtype=np.uint8).tobytes(), Oak._taken(f),
+                 f.getFrameType() == dai.EncodedFrame.FrameType.I)
+        for q in list(self._to):
+            q.put(chunk)
+
+    def chunks(self):
+        q, started = queue.Queue(), False
+        self._to.append(q)
+        try:
+            while q.qsize() < self.BEHIND:
+                chunk = q.get(timeout=GRAB_TIMEOUT_S)
+                if chunk is None:
+                    return
+                started = started or chunk[2]
+                if started:
+                    yield chunk
+        except queue.Empty:         # the camera is silent
+            return
+        finally:
+            self._to.remove(q)
+
+    def end(self):
+        for q in list(self._to):
+            q.put(None)
+
+
 class Oak(Recording, Helper):
     # Helper gives the pure projection math (pixel / xyz_estimate) the
     # D405 class has; Helper.xyz needs depth and honestly fails here.
@@ -169,7 +209,7 @@ class Oak(Recording, Helper):
         self._dev = None               # dai.Device, None when closed
         self._pipeline = None
         self._q = None                 # frame queue (latest frame only)
-        self._look = self._view = None     # the two other channels (_Channel)
+        self._look = self._video = None    # the two other channels (_Channel, _Video)
         self._ctl = None               # control queue into the ISP
         self._lock = threading.RLock()
         self._connect_kwargs = {}
@@ -358,18 +398,22 @@ class Oak(Recording, Helper):
             if wh and wh[0] % w == 0 and wh[1] % h == 0:
                 return cam.requestOutput((int(wh[0]), int(wh[1])), dai.ImgFrame.Type.NV12, fps=fps)
 
-        def mjpeg(out, quality):
+        if stream.get("live"):
+            look, video = smaller(LOOK_SCALE, 2, 2), smaller(VIDEO_SCALE, 16, 8)   # NV12's step, the encoder's
+            self._look = look and _Channel(look)
+            if video:
+                enc = p.create(dai.node.VideoEncoder).build(
+                    video, frameRate=fps, profile=dai.VideoEncoderProperties.Profile.H264_MAIN)
+                enc.setRateControlMode(dai.VideoEncoderProperties.RateControlMode.CBR)
+                enc.setBitrateKbps(VIDEO_KBPS)
+                enc.setKeyframeFrequency(max(1, round(fps)))        # who starts to watch waits 1 s at most
+                enc.setNumBFrames(0)
+                self._video = _Video(enc.out)
+        if jpeg:
             enc = p.create(dai.node.VideoEncoder).build(
                 out, frameRate=fps, profile=dai.VideoEncoderProperties.Profile.MJPEG)
-            enc.setQuality(quality)
-            return enc.out
-
-        if stream.get("live"):
-            look, view = smaller(LOOK_SCALE, 2, 2), smaller(VIEW_SCALE, 16, 8)     # NV12's step, the encoder's
-            self._look = look and _Channel(look)
-            self._view = view and _Channel(mjpeg(view, VIEW_JPEG))
-        if jpeg:
-            out = mjpeg(out, jpeg)
+            enc.setQuality(jpeg)
+            out = enc.out
         self._q = out.createOutputQueue(maxSize=1, blocking=False)
         self._ctl = cam.inputControl.createInputQueue()
         self._pipeline = p
@@ -386,7 +430,7 @@ class Oak(Recording, Helper):
         f = self._fresh(time.monotonic() + max(GRAB_TIMEOUT_S, 5.0))
         self.width, self.height = int(f.getWidth()), int(f.getHeight())
         self.stream_actual = {"width": self.width, "height": self.height, "fps": fps, "jpeg": jpeg,
-                              "live": self._look is not None and self._view is not None}
+                              "live": self._look is not None and self._video is not None}
         self._factory = self._frame_intr(f)
 
         if K is not None and D is not None:
@@ -419,7 +463,10 @@ class Oak(Recording, Helper):
     def _close_quiet(self):
         p, self._pipeline = self._pipeline, None
         dev, self._dev = self._dev, None
-        self._q = self._ctl = self._look = self._view = None
+        video, self._video = self._video, None
+        if video is not None:
+            video.end()
+        self._q = self._ctl = self._look = None
         for fn in ((lambda: p.stop()) if p is not None else None,
                    (lambda: dev.close()) if dev is not None else None):
             if fn is not None:
@@ -578,13 +625,9 @@ class Oak(Recording, Helper):
         f, t = channel.newest(after, timeout)
         return f.getCvFrame(), t, (self.width, self.height)
 
-    def view(self, after, timeout=GRAB_TIMEOUT_S):
-        """``Recording.view`` from its channel."""
-        channel = self._view
-        if channel is None:
-            return super().view(after, timeout)
-        f, t = channel.newest(after, timeout)
-        return f.getData().tobytes(), t
+    def video(self):
+        """``Recording.video``: the video channel's."""
+        return self._video and self._video.chunks()
 
     def _grab(self):
         with self._lock:

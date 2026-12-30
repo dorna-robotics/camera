@@ -5,7 +5,6 @@
     cam.history.photo(after=t)           # the first one taken after t
     cam.history.between(t0, t1)          # every photo of that time
     cam.look(after=t, scale=0.25)        # the newest picture later than t, unpacked
-    cam.view(after=t)                    # the same for a screen: a JPEG of a screen's size
     cam.record_stop()
 
 Without ``record`` a camera is as it always was: a photo when asked.
@@ -27,7 +26,6 @@ import cv2
 import numpy as np
 
 JPEG_QUALITY = 95
-VIEW_WIDTH = 2000           # a photo up to this wide goes to a screen as it is
 SCALES = {1: cv2.IMREAD_COLOR, 0.5: cv2.IMREAD_REDUCED_COLOR_2, 0.25: cv2.IMREAD_REDUCED_COLOR_4}
 # Kept beyond ``history_s``: a photo reaches the history a fraction of a
 # second after it was taken, and who asks for "the last 2 s" asks a moment
@@ -178,20 +176,12 @@ class Recording(object):
         shot = self.history.newest(after, timeout)
         return unpack(shot.jpeg, scale), shot.t, (shot.width, shot.height)
 
-    def view(self, after, timeout=3.0):
-        """For a screen that shows the camera live: the newest picture,
-        once it is one taken later than ``after`` -> (JPEG, when it was
-        taken). Out of the history, a big photo at half its size; a camera
-        that makes such a JPEG itself overrides this (Oak)."""
-        if self.history is None:
-            raise RuntimeError("camera %s does not record" % self.serial_number)
-        shot = self.history.newest(after, timeout)
-        if shot.width <= VIEW_WIDTH:
-            return shot.jpeg, shot.t
-        ok, buf = cv2.imencode(".jpg", unpack(shot.jpeg, 0.5), [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-        if not ok:
-            raise RuntimeError("jpeg encode failed")
-        return buf.tobytes(), shot.t
+    def video(self):
+        """For a live view: this camera's own H.264 video, per picture
+        (bytes, when it was taken, is it a keyframe) — Annex B, from a
+        keyframe on — until the camera closes.
+        None: it makes none, who wants a video encodes the photos."""
+        return None
 
     def _taken_at(self, shot):
         """When the ``get_all`` answer ``shot`` was taken, time.time()."""
