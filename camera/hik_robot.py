@@ -5,7 +5,7 @@ Duck-types the same surface :class:`camera.Camera` (RealSense D405) and
 / ``Detection`` treat all three alike:
 
   Device protocol   id / state / msg / on_state_change /
-                    on_hardware_available / recover / release
+                    recover / release
   Capture           connect / get_all / frame-shaped 9-tuple / close
   Intrinsics        camera_matrix / dist_coeffs / get_K / get_D
 
@@ -73,9 +73,8 @@ Differences from the D405, stated instead of papered over:
   grabs, and a grab that cannot be served. Broadcast discovery and ping
   are probes of the NETWORK — on a streaming link their replies are lost
   with the camera fine (measured false downs 2026-11-24 / 11-30) — so
-  they only answer, while down, "is the lost camera back?": then
-  ``on_hardware_available`` fires (cooldown 10 s) and the pool's
-  AutoRecover reconnects without user action. Every heal is logged and
+  they are not used for it. Once down, the camera stays down until
+  ``recover()``. Every heal is logged and
   counted (``heals``, ``last_heal``), and so is every served capture
   that lost packets: a camera that needs them has a cable, a switch
   port or a PoE budget to look at.
@@ -418,7 +417,6 @@ class HikRobot(Recording, Helper):
         self.state = "down"
         self.msg = "not connected"
         self._listeners = []
-        self._available_listeners = []
         self._listeners_lock = threading.Lock()
 
         self._cam = None               # MvCamera handle, None when closed
@@ -465,10 +463,6 @@ class HikRobot(Recording, Helper):
     def on_state_change(self, callback):
         with self._listeners_lock:
             self._listeners.append(callback)
-
-    def on_hardware_available(self, callback):
-        with self._listeners_lock:
-            self._available_listeners.append(callback)
 
     def _set_state(self, new_state, msg=""):
         new_msg = str(msg or "")
@@ -1232,7 +1226,7 @@ class HikRobot(Recording, Helper):
         self._set_state("down", "closed")
         return True
 
-    # ── Presence monitor → AutoRecover trigger (D405 hotplug parity) ─
+    # ── Session monitor ─────────────────────────────────────────────
 
     def _on_sdk_exception(self, msg_type, _user):
         """MV_CC_RegisterExceptionCallBack target — runs on an SDK thread:
@@ -1260,30 +1254,13 @@ class HikRobot(Recording, Helper):
             # missed; 2026-11-30, both cameras down at the same instant
             # right after open (one shared enumeration) — each a paused
             # run, and the watcher itself closed the working session.
-            # So probes answer one question only, while DOWN: is the lost
-            # camera back? -> fire the AutoRecover trigger (cooldown).
-            cooldown = 10.0
-            last_fire = 0.0
+            # A camera that is down stays down until recover().
             while not self._watch_stop.is_set():
-                lost = self._session_lost.wait(3.0)
-                if self._watch_stop.is_set():
-                    return
-                if lost:
-                    self._session_lost.clear()
-                    if self.state == "ok":
-                        self._heal("the SDK lost the GigE session (control-channel heartbeat)")
+                if not self._session_lost.wait(3.0) or self._watch_stop.is_set():
                     continue
-                if self.state != "down" or not (self.serial_number or self.ip):
-                    continue
-                if self._present() and (time.monotonic() - last_fire) >= cooldown:
-                    last_fire = time.monotonic()
-                    with self._listeners_lock:
-                        cbs = list(self._available_listeners)
-                    for cb in cbs:
-                        try:
-                            cb()
-                        except Exception:
-                            pass
+                self._session_lost.clear()
+                if self.state == "ok":
+                    self._heal("the SDK lost the GigE session (control-channel heartbeat)")
 
         self._watch_thread = threading.Thread(
             target=_loop, daemon=True,

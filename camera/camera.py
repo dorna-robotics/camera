@@ -333,10 +333,8 @@ def _rs_on_devices_changed(_info):
     In addition to refreshing the cached device list, walks the registered
     Camera instances and emits Device-protocol state transitions:
       USB drop  → set_state("down")    on cameras whose serial vanished.
-      USB back  → set_state("recovering") on cameras whose serial returned.
-                  Pipeline rebuild itself happens lazily on the next
-                  `frame()` call via the existing self-healing path; the
-                  state simply reflects "USB is back, ready to retry."
+      USB back  → the message of a camera that is down says so; it stays
+                  down until recover().
     """
     with _RS_LOCK:
         try:
@@ -358,23 +356,10 @@ def _rs_on_devices_changed(_info):
             if not sn:
                 continue
             if sn in current_sns:
-                # USB is back. Refresh msg so subscribers learn it's
-                # plugged in again, then fire on_hardware_available
-                # listeners so a service-layer AutoRecover can kick off
-                # a reconnect attempt automatically. The Camera itself
-                # never retries — it just emits the signal.
+                # USB is back: say so. Reconnecting is recover(), and
+                # somebody asks for it (device-guide §5).
                 if getattr(cam, "state", "ok") == "down":
-                    cam._set_state("down", "USB reconnected")
-                    try:
-                        with cam._listeners_lock:
-                            avail_cbs = list(cam._available_listeners)
-                    except Exception:
-                        avail_cbs = []
-                    for cb in avail_cbs:
-                        try:
-                            cb()
-                        except Exception:
-                            pass
+                    cam._set_state("down", "USB reconnected: press Recover")
             else:
                 if getattr(cam, "state", "ok") == "ok":
                     cam._set_state("down", "USB disconnected")
@@ -456,11 +441,7 @@ class Camera(Recording, Helper):
         self._enabled_channels = {"color", "depth"}
         self._listeners = []
         self._listeners_lock = threading.Lock()
-        # Listeners fired when the hotplug callback notices our USB came
-        # back. Used by the service layer (CameraPool) to nudge an
-        # AutoRecover loop without string-matching on msg. Camera itself
-        # does not retry — it just emits the event.
-        self._available_listeners = []
+        self._recover_lock = threading.Lock()
         # Frame-freshness baseline. ``-1`` is the "no baseline" sentinel:
         # the next frame establishes the reference. Reset to -1 whenever
         # the pipeline is disrupted (state leaves "ok") so a rebuilt
@@ -499,16 +480,6 @@ class Camera(Recording, Helper):
         """
         with self._listeners_lock:
             self._listeners.append(callback)
-
-    def on_hardware_available(self, callback):
-        """Register a callback fired when hotplug detects this camera's USB
-        re-appeared on the bus while we were down. Service layers use this
-        to drive auto-recovery. callback signature: ``callback() -> None``.
-        Fired on librealsense's notification thread — keep it cheap; do
-        the actual work on a worker thread.
-        """
-        with self._listeners_lock:
-            self._available_listeners.append(callback)
 
     def _set_state(self, new_state, msg=""):
         """Update state and fan out to listeners. No-op when *both* state and
@@ -553,42 +524,43 @@ class Camera(Recording, Helper):
         end-to-end verification is required to honor the Device-protocol
         contract that ``state == "ok"`` means data is flowing.
         """
-        self._set_state("recovering", "rebuilding pipeline")
-        # Fast-fail if the device isn't enumerated. The hotplug callback
-        # keeps rs._all_device current, so we don't even need a wait loop.
-        # A failed enumeration means we couldn't look, not that the device is
-        # gone (a sibling camera streaming is enough to break it), so fall back
-        # to the last known list rather than declaring the camera unplugged.
-        try:
-            devs = self._refresh_devices()
-        except Exception:
-            devs = list(getattr(rs, "_all_device", None) or [])
-        if self.serial_number and not any(
-            d.get("serial_number") == self.serial_number for d in devs
-        ):
-            self._set_state(
-                "down",
-                "device not detected on USB bus — reconnect the cable and retry",
-            )
-            return False
-        try:
-            ok = bool(self._recover())
-        except Exception as ex:
-            self._set_state("down", f"recovery failed: {ex}")
-            return False
-        if not ok:
-            self._set_state("down", "recovery failed")
-            return False
-        # End-to-end verification: fetch a real frame. If the pipeline
-        # came back broken (stream not started, etc.), frame() raises
-        # and self._set_state already moved us to "down".
-        try:
-            self.frame(rs.stream.color, time_out=2)
-        except Exception:
-            # frame() already set state to "down" with a precise msg.
-            return False
-        self._set_state("ok", "")
-        return True
+        with self._recover_lock:
+            self._set_state("recovering", "rebuilding pipeline")
+            # Fast-fail if the device isn't enumerated. The hotplug callback
+            # keeps rs._all_device current, so we don't even need a wait loop.
+            # A failed enumeration means we couldn't look, not that the device is
+            # gone (a sibling camera streaming is enough to break it), so fall back
+            # to the last known list rather than declaring the camera unplugged.
+            try:
+                devs = self._refresh_devices()
+            except Exception:
+                devs = list(getattr(rs, "_all_device", None) or [])
+            if self.serial_number and not any(
+                d.get("serial_number") == self.serial_number for d in devs
+            ):
+                self._set_state(
+                    "down",
+                    "device not detected on USB bus — reconnect the cable and retry",
+                )
+                return False
+            try:
+                ok = bool(self._recover())
+            except Exception as ex:
+                self._set_state("down", f"recovery failed: {ex}")
+                return False
+            if not ok:
+                self._set_state("down", "recovery failed")
+                return False
+            # End-to-end verification: fetch a real frame. If the pipeline
+            # came back broken (stream not started, etc.), frame() raises
+            # and self._set_state already moved us to "down".
+            try:
+                self.frame(rs.stream.color, time_out=2)
+            except Exception:
+                # frame() already set state to "down" with a precise msg.
+                return False
+            self._set_state("ok", "")
+            return True
 
     def release(self):
         """Device-protocol method — alias for close()."""

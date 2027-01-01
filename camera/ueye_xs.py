@@ -5,7 +5,7 @@ exposes, so ``CameraPool`` / ``MQTTDeviceAdapter`` / ``Detection`` treat
 both alike:
 
   Device protocol   id / state / msg / on_state_change /
-                    on_hardware_available / recover / release
+                    recover / release
   Capture           connect / get_all / frame-shaped 9-tuple / close
   Intrinsics        camera_matrix / dist_coeffs / get_K / get_D
 
@@ -38,10 +38,8 @@ Differences from the D405, stated instead of papered over:
   so a full-time presence monitor (3 s enumeration poll) substitutes:
   an unplug is detected in ~6-9 s WITHOUT waiting for a grab to fail
   (the handle is released immediately — required for the daemon to
-  re-claim the device later), and a replug fires
-  ``on_hardware_available`` within ~3 s of the daemon re-listing it, so
-  the pool's AutoRecover reconnects with no user action — D405-parity
-  timings on both edges. ``recover()`` fast-fails via sysfs when no IDS
+  re-claim the device later). It stays down until ``recover()``.
+  ``recover()`` fast-fails via sysfs when no IDS
   device is on the USB bus at all.
 
 ``pyueye`` (plus the IDS runtime it wraps) is only required to USE this
@@ -105,7 +103,6 @@ class UEyeXS(Recording, Helper):
         self.state = "down"
         self.msg = "not connected"
         self._listeners = []
-        self._available_listeners = []
         self._listeners_lock = threading.Lock()
 
         self._h = None                 # ueye.HIDS handle, None when closed
@@ -145,10 +142,6 @@ class UEyeXS(Recording, Helper):
     def on_state_change(self, callback):
         with self._listeners_lock:
             self._listeners.append(callback)
-
-    def on_hardware_available(self, callback):
-        with self._listeners_lock:
-            self._available_listeners.append(callback)
 
     def _set_state(self, new_state, msg=""):
         new_msg = str(msg or "")
@@ -397,7 +390,7 @@ class UEyeXS(Recording, Helper):
         self._set_state("down", "closed")
         return True
 
-    # ── Replug watcher → AutoRecover trigger (D405 hotplug parity) ───
+    # ── Presence monitor (D405 hotplug parity) ──────────────────────
 
     def _watch_start(self):
         if self._watch_thread is not None and self._watch_thread.is_alive():
@@ -407,20 +400,11 @@ class UEyeXS(Recording, Helper):
         def _loop():
             # Full-time presence monitor — the uEye SDK has no hotplug
             # callback, so this poll is the D405-parity substitute:
-            #
-            # while OK:   two consecutive enumeration misses (~6 s) =
-            #             unplugged. Go down NOW (no need to wait for a
-            #             grab to fail and block on a dead handle) and
-            #             RELEASE the handle — the daemon refuses to
-            #             re-claim a re-plugged device while a stale
-            #             handle exists.
-            # while DOWN: device enumerable again -> fire the
-            #             AutoRecover trigger (level-triggered with a
-            #             cooldown; the daemon can keep a dropped device
-            #             listed, so an absent->present edge is not
-            #             reliable). Auto-reconnect, no user action.
-            cooldown = 10.0
-            last_fire = 0.0
+            # two consecutive misses (~6 s) while ok = unplugged. Go down
+            # NOW (no need to wait for a grab to fail and block on a dead
+            # handle) and RELEASE the handle — the daemon refuses to
+            # re-claim a re-plugged device while a stale handle exists.
+            # Back only by recover().
             misses = 0
             while not self._watch_stop.wait(3.0):
                 sn = self.serial_number
@@ -444,21 +428,6 @@ class UEyeXS(Recording, Helper):
                         self._set_state(
                             "down",
                             "device not detected on USB bus — unplugged?")
-                elif self.state == "down":
-                    # Reconnect needs the DAEMON to have re-claimed the
-                    # device, so this side polls its enumeration.
-                    misses = 0
-                    present = any(d["serial_number"] == sn
-                                  for d in self.all_device())
-                    if present and (time.monotonic() - last_fire) >= cooldown:
-                        last_fire = time.monotonic()
-                        with self._listeners_lock:
-                            cbs = list(self._available_listeners)
-                        for cb in cbs:
-                            try:
-                                cb()
-                            except Exception:
-                                pass
 
         self._watch_thread = threading.Thread(target=_loop, daemon=True,
                                               name=f"ueye-watch-{self.serial_number}")

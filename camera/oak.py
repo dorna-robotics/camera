@@ -8,7 +8,7 @@ and :class:`camera.HikRobot` expose, so ``CameraPool`` /
 ``MQTTDeviceAdapter`` / ``Detection`` treat it alike:
 
   Device protocol   id / state / msg / on_state_change /
-                    on_hardware_available / recover / release
+                    recover / release
   Capture           connect / get_all / frame-shaped 9-tuple / close
   Intrinsics        camera_matrix / dist_coeffs / get_K / get_D
 
@@ -59,10 +59,8 @@ What is different, stated instead of papered over:
   the mains so LED / fluorescent light does not band the image; ``None``
   leaves the device default.
 - **Hotplug.** A presence monitor polls the USB devices every 3 s: an
-  unplugged camera goes ``down`` at once (the device handle closes), and
-  while down the camera reappearing fires ``on_hardware_available``
-  (cooldown 10 s) so the pool's AutoRecover reconnects it — the same
-  timings as the D405 / uEye / Hikrobot paths.
+  unplugged camera goes ``down`` at once (the device handle closes) and
+  stays down until ``recover()``.
 
 ``depthai`` (pip, Luxonis) is only required to USE this class — the
 module imports without it, enumeration returns [] and says why once,
@@ -203,7 +201,6 @@ class Oak(Recording, Helper):
         self.state = "down"
         self.msg = "not connected"
         self._listeners = []
-        self._available_listeners = []
         self._listeners_lock = threading.Lock()
 
         self._dev = None               # dai.Device, None when closed
@@ -245,10 +242,6 @@ class Oak(Recording, Helper):
     def on_state_change(self, callback):
         with self._listeners_lock:
             self._listeners.append(callback)
-
-    def on_hardware_available(self, callback):
-        with self._listeners_lock:
-            self._available_listeners.append(callback)
 
     def _set_state(self, new_state, msg=""):
         new_msg = str(msg or "")
@@ -483,7 +476,7 @@ class Oak(Recording, Helper):
         self._set_state("down", "closed")
         return True
 
-    # ── Presence monitor → AutoRecover trigger (D405 hotplug parity) ─
+    # ── Presence monitor (D405 hotplug parity) ──────────────────────
 
     def _watch_start(self):
         if self._watch_thread is not None and self._watch_thread.is_alive():
@@ -491,37 +484,22 @@ class Oak(Recording, Helper):
         self._watch_stop.clear()
 
         def _loop():
-            # while OK:   the device handle closed (XLink lost the link) or
-            #             the camera gone from USB twice running = unplugged.
-            #             Go down and release the handle.
-            # while DOWN: the camera back on USB -> fire the AutoRecover
-            #             trigger (level-triggered, cooldown).
-            cooldown, last_fire, misses = 10.0, 0.0, 0
+            # While ok: the device handle closed (XLink lost the link) or
+            # the camera gone from USB twice running = unplugged. Go down
+            # and release the handle; back only by recover().
+            misses = 0
             while not self._watch_stop.wait(3.0):
-                if not self.serial_number:
+                if not self.serial_number or self.state != "ok":
+                    misses = 0
                     continue
                 present = self.serial_number in self._connected_ids()
-                if self.state == "ok":
-                    dead = self._dev is None or self._dev.isClosed()
-                    misses = 0 if present else misses + 1
-                    if dead or misses >= 2:
-                        misses = 0
-                        with self._lock:
-                            self._close_quiet()
-                        self._set_state("down", "device lost on USB — unplugged?")
-                elif self.state == "down":
-                    if self._watch_stop.is_set():
-                        return      # close() ran during the USB check: not a replug
+                dead = self._dev is None or self._dev.isClosed()
+                misses = 0 if present else misses + 1
+                if dead or misses >= 2:
                     misses = 0
-                    if present and (time.monotonic() - last_fire) >= cooldown:
-                        last_fire = time.monotonic()
-                        with self._listeners_lock:
-                            cbs = list(self._available_listeners)
-                        for cb in cbs:
-                            try:
-                                cb()
-                            except Exception:
-                                pass
+                    with self._lock:
+                        self._close_quiet()
+                    self._set_state("down", "device lost on USB — unplugged?")
 
         self._watch_thread = threading.Thread(
             target=_loop, daemon=True, name=f"oak-watch-{self.serial_number}")

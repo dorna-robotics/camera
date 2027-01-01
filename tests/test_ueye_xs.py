@@ -20,7 +20,7 @@ def test_device_protocol_surface():
     """The pool + MQTT adapter duck-type these — presence is the contract."""
     u = UEyeXS()
     for attr in ("id", "state", "msg", "on_state_change",
-                 "on_hardware_available", "recover", "release", "close",
+                 "recover", "release", "close",
                  "connect", "get_all", "camera_matrix", "dist_coeffs",
                  "get_K", "get_D"):
         assert hasattr(u, attr), f"missing Device-protocol attr: {attr}"
